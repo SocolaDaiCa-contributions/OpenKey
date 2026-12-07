@@ -11,6 +11,9 @@
 #include <vector>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <map>
+#include <fstream>
+#include <sys/stat.h>
 #include <X11/Xlib.h>
 extern "C" int XTestFakeKeyEvent(Display*, unsigned int, int, unsigned long); // libXtst, no -dev header needed
 #include "../engine/Engine.h"
@@ -131,6 +134,81 @@ static int selftest() {
 
 static std::deque<QKey> gQueue; // keys typed while a replacement is in flight
 static bool gFlushScheduled = false;
+
+// ---- config (~/.config/openkey/config.ini, written by openkey-settings.py) ----
+static int gWant = 1 | 8; // switch hotkey modifiers: 1 Ctrl, 2 Alt, 4 Super, 8 Shift
+static time_t gCfgMtime;
+static std::string cfg_path() { return std::string(g_get_user_config_dir()) + "/openkey/config.ini"; }
+static std::map<std::string, int> cfg_read() {
+    std::map<std::string, int> m;
+    std::ifstream f(cfg_path());
+    std::string line;
+    while (std::getline(f, line)) { size_t q = line.find('='); if (q != std::string::npos) m[line.substr(0, q)] = atoi(line.c_str() + q + 1); }
+    return m;
+}
+static void cfg_apply(std::map<std::string, int>& m) {
+    auto get = [&](const char* k, int d) { return m.count(k) ? m[k] : d; };
+    vInputType = get("input_type", 0); vCheckSpelling = get("spelling", 1); vUseModernOrthography = get("modern", 0);
+    vRestoreIfWrongSpelling = get("restore", 1); vAllowConsonantZFWJ = get("zfwj", 0); vQuickTelex = get("quick_telex", 0);
+    vFreeMark = get("free_mark", 0); vUpperCaseFirstChar = get("caps_first", 0); vLanguage = get("language", 1);
+    gWant = get("sw_ctrl", 1) | get("sw_alt", 0) << 1 | get("sw_super", 0) << 2 | get("sw_shift", 1) << 3;
+}
+static void cfg_set(const char* key, int v) { // keep the other keys; Python settings app reads the same file
+    auto m = cfg_read(); m[key] = v;
+    g_mkdir_with_parents((std::string(g_get_user_config_dir()) + "/openkey").c_str(), 0755);
+    std::ofstream f(cfg_path());
+    for (auto& kv : m) f << kv.first << '=' << kv.second << '\n';
+    struct stat st; if (!stat(cfg_path().c_str(), &st)) gCfgMtime = st.st_mtime;
+}
+static void tray_sync();
+static gboolean cfg_poll(gpointer) {
+    struct stat st;
+    if (stat(cfg_path().c_str(), &st) || st.st_mtime == gCfgMtime) return TRUE;
+    gCfgMtime = st.st_mtime;
+    auto m = cfg_read(); cfg_apply(m); startNewSession(); tray_sync();
+    DBG("config reloaded");
+    return TRUE;
+}
+
+// ---- switch hotkey: modifiers only (default Ctrl+Shift), fires on release if no other key was pressed ----
+static int gHeld, gMaxHeld; static bool gHkCancel;
+static int mod_bit(guint k) {
+    switch (k) {
+    case IBUS_KEY_Control_L: case IBUS_KEY_Control_R: return 1;
+    case IBUS_KEY_Alt_L: case IBUS_KEY_Alt_R: case IBUS_KEY_Meta_L: case IBUS_KEY_Meta_R: return 2;
+    case IBUS_KEY_Super_L: case IBUS_KEY_Super_R: return 4;
+    case IBUS_KEY_Shift_L: case IBUS_KEY_Shift_R: return 8;
+    }
+    return 0;
+}
+static bool hotkey_fired(guint keyval, bool release) {
+    int bit = mod_bit(keyval);
+    if (!bit) { if (!release) gHkCancel = true; return false; }
+    if (!release) { gHeld |= bit; gMaxHeld |= bit; return false; }
+    gHeld &= ~bit;
+    bool fire = !gHkCancel && gWant && gMaxHeld == gWant;
+    if (fire) gHkCancel = true;
+    if (!gHeld) { gMaxHeld = 0; gHkCancel = false; }
+    return fire;
+}
+static void toggle_language() {
+    vLanguage = !vLanguage; startNewSession(); cfg_set("language", vLanguage); tray_sync();
+    DBG("language -> %s", vLanguage ? "vi" : "en");
+}
+
+static int hotkey_selftest() { // Ctrl+Shift fires once on release; Ctrl+Shift+E and Ctrl alone do not
+    const guint C = IBUS_KEY_Control_L, S = IBUS_KEY_Shift_L, E = IBUS_KEY_e;
+    int fired = 0; gWant = 9;
+    auto ev = [&](guint k, bool rel) { fired += hotkey_fired(k, rel); };
+    ev(C, 0); ev(S, 0); ev(S, 1); ev(C, 1);            // +1
+    ev(C, 0); ev(S, 0); ev(E, 0); ev(E, 1); ev(S, 1); ev(C, 1); // cancelled
+    ev(C, 0); ev(C, 1);                                // only Ctrl
+    ev(S, 0); ev(C, 0); ev(C, 1); ev(S, 1);            // +1 (any order)
+    bool ok = fired == 2;
+    printf("hotkey selftest: %s\n", ok ? "OK" : "FAIL");
+    return ok ? 0 : 1;
+}
+
 static gboolean process_key_event(IBusEngine*, guint, guint, guint);
 
 static void forward_key(IBusEngine* e, const QKey& k) {
@@ -169,6 +247,8 @@ static gboolean process_key_event(IBusEngine* e, guint keyval, guint keycode, gu
         }
         return FALSE;
     }
+    if (mod_bit(keyval)) DBG("mod keyval=0x%x state=0x%x", keyval, state);
+    if (hotkey_fired(keyval, state & IBUS_RELEASE_MASK)) toggle_language();
     if (state & IBUS_RELEASE_MASK) return FALSE;
     if (!vLanguage) return FALSE; // English mode (tray toggle)
     if (gPendingBS > 0 || gFlushScheduled) { gQueue.push_back({keyval, keycode, state}); return TRUE; }
@@ -259,10 +339,21 @@ static void* gInd;
 static void* (*ai_set_icon)(void*, const char*, const char*);
 static gboolean (*gtk_item_active)(void*);
 
-static void on_toggle(void* item, gpointer) {
-    vLanguage = gtk_item_active(item) ? 1 : 0;
-    startNewSession();
+static void* gToggleItem;
+static void (*gtk_item_set_active)(void*, gboolean);
+static void tray_sync() {
+    if (!gInd) return;
     ai_set_icon(gInd, vLanguage ? "openkey-vi" : "openkey-en", "OpenKey");
+    if (gtk_item_active(gToggleItem) != (gboolean)(vLanguage != 0)) gtk_item_set_active(gToggleItem, vLanguage);
+}
+static void on_toggle(void* item, gpointer) {
+    if (gtk_item_active(item) != (gboolean)(vLanguage != 0)) toggle_language();
+}
+static std::string gShareDir;
+static void on_settings(void*, gpointer) {
+    std::string script = gShareDir + "/openkey-settings.py";
+    const char* argv[] = {"/usr/bin/python3", script.c_str(), NULL};
+    g_spawn_async(NULL, (char**)argv, NULL, G_SPAWN_STDOUT_TO_DEV_NULL, NULL, NULL, NULL, NULL);
 }
 static void on_quit(void*, gpointer) { g_main_loop_quit(gLoop); }
 
@@ -281,10 +372,12 @@ static void tray_init() {
     typedef void* (*app_indicator_new_with_path_t)(const char*, const char*, int, const char*);
     typedef void (*app_indicator_set_status_t)(void*, int);
     typedef void (*app_indicator_set_menu_t)(void*, void*);
+    typedef void (*app_indicator_set_secondary_activate_target_t)(void*, void*);
     SYM(gtk, gtk_init_check) SYM(gtk, gtk_menu_new) SYM(gtk, gtk_check_menu_item_new_with_label)
     SYM(gtk, gtk_menu_item_new_with_label) SYM(gtk, gtk_check_menu_item_set_active) SYM(gtk, gtk_menu_shell_append)
     SYM(gtk, gtk_widget_show_all) SYM(ai, app_indicator_new_with_path) SYM(ai, app_indicator_set_status)
-    SYM(ai, app_indicator_set_menu)
+    SYM(ai, app_indicator_set_menu) SYM(ai, app_indicator_set_secondary_activate_target)
+    gtk_item_set_active = gtk_check_menu_item_set_active;
     ai_set_icon = (void* (*)(void*, const char*, const char*))dlsym(ai, "app_indicator_set_icon_full");
     gtk_item_active = (gboolean (*)(void*))dlsym(gtk, "gtk_check_menu_item_get_active");
     if (!ai_set_icon || !gtk_item_active || !gtk_init_check(NULL, NULL)) return;
@@ -292,22 +385,27 @@ static void tray_init() {
     char exe[4096] = {0};
     ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
     std::string dir = n > 0 ? std::string(exe, n) : "";
-    dir = dir.substr(0, dir.rfind('/')) + "/icons";
-    if (access((dir + "/openkey-vi.svg").c_str(), R_OK))
-        dir = std::string(g_get_user_data_dir()) + "/openkey/icons";
+    gShareDir = dir.substr(0, dir.rfind('/'));
+    if (access((gShareDir + "/icons/openkey-vi.svg").c_str(), R_OK)) gShareDir = std::string(g_get_user_data_dir()) + "/openkey";
+    dir = gShareDir + "/icons";
 
     gInd = app_indicator_new_with_path("openkey", "openkey-vi", 0 /* APPLICATION_STATUS */, dir.c_str());
     void* menu = gtk_menu_new();
-    void* toggle = gtk_check_menu_item_new_with_label("Gõ tiếng Việt");
+    void* toggle = gToggleItem = gtk_check_menu_item_new_with_label("Gõ tiếng Việt");
     gtk_check_menu_item_set_active(toggle, vLanguage);
+    void* settings = gtk_menu_item_new_with_label("Cài đặt…");
     void* quit = gtk_menu_item_new_with_label("Thoát");
+    g_signal_connect(settings, "activate", G_CALLBACK(on_settings), NULL);
     g_signal_connect(toggle, "toggled", G_CALLBACK(on_toggle), NULL);
     g_signal_connect(quit, "activate", G_CALLBACK(on_quit), NULL);
     gtk_menu_shell_append(menu, toggle);
+    gtk_menu_shell_append(menu, settings);
     gtk_menu_shell_append(menu, quit);
     gtk_widget_show_all(menu);
     app_indicator_set_menu(gInd, menu);
+    app_indicator_set_secondary_activate_target(gInd, settings); // middle click; GNOME has no double-click
     app_indicator_set_status(gInd, 1 /* ACTIVE */);
+    tray_sync();
     DBG("tray: ready (icons: %s)", dir.c_str());
 }
 
@@ -315,7 +413,7 @@ static void bus_disconnected(IBusBus*, gpointer loop) { g_main_loop_quit((GMainL
 
 int main(int argc, char** argv) {
     pData = (vKeyHookState*)vKeyInit();
-    if (argc > 1 && !strcmp(argv[1], "--selftest")) return selftest();
+    if (argc > 1 && !strcmp(argv[1], "--selftest")) return selftest() | hotkey_selftest();
     ibus_init();
     IBusBus* bus = ibus_bus_new();
     if (!ibus_bus_is_connected(bus)) { fprintf(stderr, "openkey: cannot connect to ibus-daemon\n"); return 1; }
@@ -333,6 +431,8 @@ int main(int argc, char** argv) {
             "vi", "GPL", "OpenKey", "", "us"));
         ibus_bus_register_component(bus, comp);
     }
+    { auto m = cfg_read(); cfg_apply(m); struct stat st; if (!stat(cfg_path().c_str(), &st)) gCfgMtime = st.st_mtime; }
+    g_timeout_add(500, cfg_poll, NULL);
     tray_init();
     g_main_loop_run(loop);
     return 0;
