@@ -10,6 +10,7 @@
 #include <deque>
 #include <vector>
 #include <unistd.h>
+#include <dlfcn.h>
 #include <X11/Xlib.h>
 extern "C" int XTestFakeKeyEvent(Display*, unsigned int, int, unsigned long); // libXtst, no -dev header needed
 #include "../engine/Engine.h"
@@ -169,6 +170,7 @@ static gboolean process_key_event(IBusEngine* e, guint keyval, guint keycode, gu
         return FALSE;
     }
     if (state & IBUS_RELEASE_MASK) return FALSE;
+    if (!vLanguage) return FALSE; // English mode (tray toggle)
     if (gPendingBS > 0 || gFlushScheduled) { gQueue.push_back({keyval, keycode, state}); return TRUE; }
     if (keyval >= IBUS_KEY_Shift_L && keyval <= IBUS_KEY_Hyper_R) return FALSE; // bare modifiers
     DBG("key keyval=0x%x keycode=%u state=0x%x", keyval, keycode, state);
@@ -249,6 +251,66 @@ static void openkey_engine_class_init(OpenKeyEngineClass* k) {
     c->set_surrounding_text = set_surrounding;
 }
 
+
+// ---- tray icon (top bar): loaded at run time so GTK / appindicator -dev packages are not needed ----
+// shortcut: needs libayatana-appindicator3 + GNOME appindicator extension; without them there is just no icon.
+static GMainLoop* gLoop;
+static void* gInd;
+static void* (*ai_set_icon)(void*, const char*, const char*);
+static gboolean (*gtk_item_active)(void*);
+
+static void on_toggle(void* item, gpointer) {
+    vLanguage = gtk_item_active(item) ? 1 : 0;
+    startNewSession();
+    ai_set_icon(gInd, vLanguage ? "openkey-vi" : "openkey-en", "OpenKey");
+}
+static void on_quit(void*, gpointer) { g_main_loop_quit(gLoop); }
+
+static void tray_init() {
+    void* gtk = dlopen("libgtk-3.so.0", RTLD_LAZY);
+    void* ai = dlopen("libayatana-appindicator3.so.1", RTLD_LAZY);
+    if (!gtk || !ai) { DBG("tray: gtk/appindicator not found"); return; }
+#define SYM(h, n) n##_t n = (n##_t)dlsym(h, #n); if (!n) return;
+    typedef gboolean (*gtk_init_check_t)(int*, char***);
+    typedef void* (*gtk_menu_new_t)();
+    typedef void* (*gtk_check_menu_item_new_with_label_t)(const char*);
+    typedef void* (*gtk_menu_item_new_with_label_t)(const char*);
+    typedef void (*gtk_check_menu_item_set_active_t)(void*, gboolean);
+    typedef void (*gtk_menu_shell_append_t)(void*, void*);
+    typedef void (*gtk_widget_show_all_t)(void*);
+    typedef void* (*app_indicator_new_with_path_t)(const char*, const char*, int, const char*);
+    typedef void (*app_indicator_set_status_t)(void*, int);
+    typedef void (*app_indicator_set_menu_t)(void*, void*);
+    SYM(gtk, gtk_init_check) SYM(gtk, gtk_menu_new) SYM(gtk, gtk_check_menu_item_new_with_label)
+    SYM(gtk, gtk_menu_item_new_with_label) SYM(gtk, gtk_check_menu_item_set_active) SYM(gtk, gtk_menu_shell_append)
+    SYM(gtk, gtk_widget_show_all) SYM(ai, app_indicator_new_with_path) SYM(ai, app_indicator_set_status)
+    SYM(ai, app_indicator_set_menu)
+    ai_set_icon = (void* (*)(void*, const char*, const char*))dlsym(ai, "app_indicator_set_icon_full");
+    gtk_item_active = (gboolean (*)(void*))dlsym(gtk, "gtk_check_menu_item_get_active");
+    if (!ai_set_icon || !gtk_item_active || !gtk_init_check(NULL, NULL)) return;
+
+    char exe[4096] = {0};
+    ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
+    std::string dir = n > 0 ? std::string(exe, n) : "";
+    dir = dir.substr(0, dir.rfind('/')) + "/icons";
+    if (access((dir + "/openkey-vi.svg").c_str(), R_OK))
+        dir = std::string(g_get_user_data_dir()) + "/openkey/icons";
+
+    gInd = app_indicator_new_with_path("openkey", "openkey-vi", 0 /* APPLICATION_STATUS */, dir.c_str());
+    void* menu = gtk_menu_new();
+    void* toggle = gtk_check_menu_item_new_with_label("Gõ tiếng Việt");
+    gtk_check_menu_item_set_active(toggle, vLanguage);
+    void* quit = gtk_menu_item_new_with_label("Thoát");
+    g_signal_connect(toggle, "toggled", G_CALLBACK(on_toggle), NULL);
+    g_signal_connect(quit, "activate", G_CALLBACK(on_quit), NULL);
+    gtk_menu_shell_append(menu, toggle);
+    gtk_menu_shell_append(menu, quit);
+    gtk_widget_show_all(menu);
+    app_indicator_set_menu(gInd, menu);
+    app_indicator_set_status(gInd, 1 /* ACTIVE */);
+    DBG("tray: ready (icons: %s)", dir.c_str());
+}
+
 static void bus_disconnected(IBusBus*, gpointer loop) { g_main_loop_quit((GMainLoop*)loop); }
 
 int main(int argc, char** argv) {
@@ -257,7 +319,7 @@ int main(int argc, char** argv) {
     ibus_init();
     IBusBus* bus = ibus_bus_new();
     if (!ibus_bus_is_connected(bus)) { fprintf(stderr, "openkey: cannot connect to ibus-daemon\n"); return 1; }
-    GMainLoop* loop = g_main_loop_new(NULL, FALSE);
+    GMainLoop* loop = gLoop = g_main_loop_new(NULL, FALSE);
     g_signal_connect(bus, "disconnected", G_CALLBACK(bus_disconnected), loop);
 
     IBusFactory* factory = ibus_factory_new(ibus_bus_get_connection(bus));
@@ -271,6 +333,7 @@ int main(int argc, char** argv) {
             "vi", "GPL", "OpenKey", "", "us"));
         ibus_bus_register_component(bus, comp);
     }
+    tray_init();
     g_main_loop_run(loop);
     return 0;
 }

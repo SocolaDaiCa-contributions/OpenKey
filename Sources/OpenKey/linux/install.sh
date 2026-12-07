@@ -7,6 +7,7 @@ mkdir -p ~/.local/bin ~/.config/autostart
 install -m755 openkey-ibus ~/.local/bin/openkey-ibus
 # ibus-daemon only reads system component dirs (needs root), so run the engine at login;
 # it registers itself with the daemon on start.
+mkdir -p ~/.local/share/openkey; cp -r icons ~/.local/share/openkey/
 cat > ~/.config/autostart/openkey-ibus.desktop <<X
 [Desktop Entry]
 Type=Application
